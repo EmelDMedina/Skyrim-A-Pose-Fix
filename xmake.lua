@@ -8,6 +8,11 @@ local license = "GPL-3.0"
 -- set minimum xmake version
 set_xmakever("2.8.2")
 
+-- Match the Rust static library (serde_hkx_ffi), which uses the dynamic
+-- MSVC runtime by default. Set globally before includes/add_requires so
+-- packages are synchronized too.
+set_runtimes("MD")
+
 -- includes
 includes("lib/commonlibsse-ng")
 

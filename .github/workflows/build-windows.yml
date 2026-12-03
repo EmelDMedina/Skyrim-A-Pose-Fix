@@ -1,0 +1,108 @@
+name: Build Windows plugin
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - ".github/workflows/build-windows.yml"
+      - "src/**"
+      - "lib/serdehkx/**"
+      - "ini/**"
+      - "patches/**"
+      - "xmake.lua"
+      - "xmake-rules.lua"
+      - "xmake-requires.lock"
+
+jobs:
+  build:
+    name: Skyrim 1.7.104 (CommonLibSSE-NG + serde-hkx)
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    env:
+      SERDE_HKX_COMMIT: 3f53c0596dd916c964d7efe71fb514cc74430a51
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Patch CommonLibSSE-NG for AE 1.7.99+ / format 5
+        shell: pwsh
+        run: |
+          git -C lib/commonlibsse-ng -c core.autocrlf=false apply --ignore-whitespace --whitespace=nowarn "${{ github.workspace }}/patches/commonlibsse-ng-1.7.104.patch"
+          git -C lib/commonlibsse-ng diff --stat
+
+      - name: Setup XMake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: "3.0.9"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build serde_hkx_ffi static library
+        shell: pwsh
+        env:
+          # The crate ships a .cargo/config.toml with +crt-static, but cargo
+          # only discovers it when run from inside the crate directory. Force
+          # the dynamic runtime explicitly so it matches XMake's /MD.
+          RUSTFLAGS: "-C target-feature=-crt-static"
+        run: |
+          $src = Join-Path $env:RUNNER_TEMP "serde-hkx"
+          git clone --filter=blob:none https://github.com/SARDONYX-sard/serde-hkx.git $src
+          git -C $src checkout $env:SERDE_HKX_COMMIT
+          cargo build --release --locked -p serde_hkx_ffi --manifest-path (Join-Path $src "Cargo.toml")
+          New-Item -ItemType Directory -Force lib/serdehkx | Out-Null
+          Copy-Item (Join-Path $src "target/release/serde_hkx_ffi.lib") "lib/serdehkx/serde_hkx_ffi.lib"
+
+      - name: Configure XMake
+        shell: pwsh
+        run: |
+          xmake f -p windows -a x64 -m releasedbg -y
+
+      - name: Build APoseFix
+        shell: pwsh
+        run: |
+          xmake -y
+
+      - name: Collect artifact
+        shell: pwsh
+        run: |
+          $dll = Get-ChildItem -Path build -Recurse -Filter APoseFix.dll |
+            Where-Object { $_.FullName -notmatch '\\obj\\' } |
+            Select-Object -First 1
+          if (-not $dll) {
+            throw "APoseFix.dll was not produced by the build."
+          }
+
+          $out = "dist/SKSE/Plugins"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item $dll.FullName (Join-Path $out "APoseFix.dll")
+
+          $pdb = Get-ChildItem -Path build -Recurse -Filter APoseFix.pdb |
+            Where-Object { $_.FullName -notmatch '\\obj\\' } |
+            Select-Object -First 1
+          if ($pdb) {
+            Copy-Item $pdb.FullName (Join-Path $out "APoseFix.pdb")
+          }
+
+          $iniOut = Join-Path $out "APoseFix"
+          New-Item -ItemType Directory -Force $iniOut | Out-Null
+          Copy-Item "ini/Settings.ini" (Join-Path $iniOut "Settings.ini")
+
+          Get-ChildItem -Path dist -Recurse | Select-Object FullName
+
+      - name: Upload APoseFix artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: APoseFix-1.7.104
+          path: dist/
+          if-no-files-found: error

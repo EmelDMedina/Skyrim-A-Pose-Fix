@@ -1,0 +1,2 @@
+# Keep patches byte-for-byte (LF) so they apply cleanly on Windows runners.
+*.patch -text

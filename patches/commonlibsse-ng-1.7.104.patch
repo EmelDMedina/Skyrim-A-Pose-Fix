@@ -1,0 +1,341 @@
+diff --git a/include/REL/ID.h b/include/REL/ID.h
+index cb3eb7e23..e636af0b6 100644
+--- a/include/REL/ID.h
++++ b/include/REL/ID.h
+@@ -65,6 +65,7 @@ namespace REL
+ 		{
+ 			SSEv1,
+ 			SSEv2,
++			SSEv5,
+ 			VR
+ 		};
+ 
+@@ -153,6 +154,8 @@ namespace REL
+ 				return _instance.load_file(a_filePath.data(), a_version, 1, false);
+ 			case Format::SSEv2:
+ 				return _instance.load_file(a_filePath.data(), a_version, 2, false);
++			case Format::SSEv5:
++				return _instance.load_file(a_filePath.data(), a_version, 5, false);
+ #	ifdef ENABLE_SKYRIM_VR
+ 			case Format::VR:
+ 				return _instance.load_csv(a_filePath.data(), a_version, false);
+@@ -171,6 +174,20 @@ namespace REL
+ 
+ 		[[nodiscard]] inline std::size_t id2offset(std::uint64_t a_id) const
+ 		{
++			// Format 5 (AE 1.7.99+) stores a dense array indexed directly by ID.
++			if (_loadedFormat == Format::SSEv5) {
++				if (a_id >= _id2offsetDense.size() || _id2offsetDense[a_id] == 0) {
++					stl::report_and_fail(
++						std::format(
++							"Failed to find the id within the address library: {}\n"
++							"This means this script extender plugin is incompatible with the address "
++							"library for this version of the game, and thus does not support it."sv,
++							a_id));
++				}
++
++				return static_cast<std::size_t>(_id2offsetDense[a_id]);
++			}
++
+ 			mapping_t  elem{ a_id, 0 };
+ 			const auto it = std::lower_bound(
+ 				_id2offset.begin(),
+@@ -228,6 +245,8 @@ namespace REL
+ 
+ 			inline void ignore(std::streamsize a_count) { _stream.ignore(a_count); }
+ 
++			inline void read(char* a_data, std::streamsize a_count) { _stream.read(a_data, a_count); }
++
+ 			template <class T>
+ 			inline void readin(T& a_val)
+ 			{
+@@ -253,20 +272,8 @@ namespace REL
+ 		class header_t
+ 		{
+ 		public:
+-			void read(istream_t& a_in, std::uint8_t a_formatVersion)
++			void read(istream_t& a_in)
+ 			{
+-				std::int32_t format{};
+-				a_in.readin(format);
+-				if (format != a_formatVersion) {
+-					stl::report_and_fail(
+-						std::format(
+-							"Unsupported address library format: {}\n"
+-							"This means this script extender plugin is incompatible with the address "
+-							"library available for this version of the game, and thus does not "
+-							"support it."sv,
+-							format));
+-				}
+-
+ 				std::int32_t version[4]{};
+ 				std::int32_t nameLen{};
+ 				a_in.readin(version);
+@@ -293,6 +300,39 @@ namespace REL
+ 			std::int32_t _addressCount{ 0 };
+ 		};
+ 
++		// Header for format 5 (AE 1.7.99+): a fixed 64-byte name field, a
++		// reserved data-format field, and the dense array's element count.
++		class header_v5_t
++		{
++		public:
++			void read(istream_t& a_in)
++			{
++				std::uint32_t version[4]{};
++				a_in.readin(version);
++
++				char name[64]{};
++				a_in.readin(name);
++
++				a_in.readin(_pointerSize);
++				a_in.readin(_dataFormat);
++				a_in.readin(_offsetCount);
++
++				for (std::size_t i = 0; i < std::extent_v<decltype(version)>; ++i) {
++					_version[i] = static_cast<std::uint16_t>(version[i]);
++				}
++			}
++
++			[[nodiscard]] std::size_t offset_count() const noexcept { return static_cast<std::size_t>(_offsetCount); }
++
++			[[nodiscard]] Version version() const noexcept { return _version; }
++
++		private:
++			Version      _version;
++			std::int32_t _pointerSize{ 0 };
++			std::int32_t _dataFormat{ 0 };
++			std::int32_t _offsetCount{ 0 };
++		};
++
+ 		IDDatabase() = default;
+ 		IDDatabase(const IDDatabase&) = delete;
+ 		IDDatabase(IDDatabase&&) = delete;
+@@ -320,7 +360,9 @@ namespace REL
+ 							std::format("Data/SKSE/Plugins/versionlib-{}.bin"sv, version.string()) :
+ 							std::format("Data/SKSE/Plugins/version-{}.bin"sv, version.string()))
+ 						.value_or(L"<unknown filename>"s);
+-				load_file(filename, version, Module::IsAE() ? 2 : 1, true);
++				// 0 means "auto-detect", so the 1.7.99+ format-5 database
++				// is picked up even though IsAE() only tells us the runtime.
++				load_file(filename, version, 0, true);
+ #ifdef ENABLE_SKYRIM_VR
+ 			}
+ #endif
+@@ -328,6 +370,8 @@ namespace REL
+ 
+ 		bool load_file(stl::zwstring a_filename, Version a_version, std::uint8_t a_formatVersion, bool a_failOnError);
+ 
++		bool load_v5(stl::zwstring a_filename, header_v5_t a_header, Version a_version, bool a_failOnError);
++
+ #ifdef ENABLE_SKYRIM_VR
+ 		bool load_csv(stl::zwstring a_filename, Version a_version, bool a_failOnError);
+ #endif
+@@ -421,13 +465,19 @@ namespace REL
+ 		{
+ 			_mmap.close();
+ 			_id2offset = {};
++			_id2offsetDense = {};
++			_denseData.clear();
++			_loadedFormat = Format::SSEv1;
+ 		}
+ 
+-		static IDDatabase              _instance;
+-		static inline std::atomic_bool _initialized{ false };
+-		static inline std::mutex       _initLock;
+-		detail::memory_map             _mmap;
+-		std::span<mapping_t>           _id2offset;
++		static IDDatabase                   _instance;
++		static inline std::atomic_bool      _initialized{ false };
++		static inline std::mutex            _initLock;
++		detail::memory_map                  _mmap;
++		std::span<mapping_t>                _id2offset;       // format 1/2/VR: sparse, sorted by id
++		std::vector<std::uint32_t>          _denseData;       // format 5 backing storage
++		std::span<const std::uint32_t>      _id2offsetDense;  // format 5: dense, direct-indexed by id
++		Format                              _loadedFormat{ Format::SSEv1 };
+ 
+ #ifdef ENABLE_SKYRIM_VR
+ 		Version _vrAddressLibraryVersion;
+diff --git a/include/REL/Module.h b/include/REL/Module.h
+index d7c2c3b63..b40af18e4 100644
+--- a/include/REL/Module.h
++++ b/include/REL/Module.h
+@@ -164,14 +164,13 @@ namespace REL
+ 			_instance._filename = _instance._filePath = a_filename.data();
+ 			_instance._version = a_version;
+ 			if (a_runtime == Runtime::Unknown) {
+-				switch (a_version[1]) {
+-				case 4:
++				// AE 1.7.99+ bumped the minor version (1.7.x), so AE must be
++				// detected as minor >= 6 rather than exactly 6.
++				if (a_version[1] == 4) {
+ 					_instance._runtime = Runtime::VR;
+-					break;
+-				case 6:
++				} else if (a_version[1] >= 6) {
+ 					_instance._runtime = Runtime::AE;
+-					break;
+-				default:
++				} else {
+ 					_instance._runtime = Runtime::SE;
+ 				}
+ 			} else {
+@@ -336,14 +335,13 @@ namespace REL
+ 			const auto version = GetFileVersion(_filePath);
+ 			if (version) {
+ 				_version = *version;
+-				switch (_version[1]) {
+-				case 4:
++				// AE 1.7.99+ bumped the minor version (1.7.x), so AE must be
++				// detected as minor >= 6 rather than exactly 6.
++				if (_version[1] == 4) {
+ 					_runtime = Runtime::VR;
+-					break;
+-				case 6:
++				} else if (_version[1] >= 6) {
+ 					_runtime = Runtime::AE;
+-					break;
+-				default:
++				} else {
+ 					_runtime = Runtime::SE;
+ 				}
+ 				return true;
+diff --git a/src/REL/ID.cpp b/src/REL/ID.cpp
+index 5ea2a2c6a..9fe789ea1 100644
+--- a/src/REL/ID.cpp
++++ b/src/REL/ID.cpp
+@@ -96,26 +96,65 @@ namespace REL
+ 	bool IDDatabase::load_file(stl::zwstring a_filename, Version a_version, std::uint8_t a_formatVersion, bool a_failOnError)
+ 	{
+ 		try {
+-			istream_t in(a_filename.data(), std::ios::in | std::ios::binary);
+-			header_t  header;
+-			header.read(in, a_formatVersion);
+-			if (header.version() != a_version) {
+-				return stl::report_and_error("version mismatch"sv, a_failOnError);
++			istream_t    in(a_filename.data(), std::ios::in | std::ios::binary);
++			std::int32_t format{};
++			in.readin(format);
++
++			// a_formatVersion == 0 means auto-detect.
++			if (a_formatVersion != 0 && format != static_cast<std::int32_t>(a_formatVersion)) {
++				return stl::report_and_error(
++					std::format(
++						"Unsupported address library format: {}\n"
++						"This means this script extender plugin is incompatible with the address "
++						"library available for this version of the game, and thus does not "
++						"support it."sv,
++						format),
++					a_failOnError);
+ 			}
+ 
+-			auto mapname = L"CommonLibSSEOffsets-v2-"s;
+-			mapname += a_version.wstring();
+-			const auto byteSize = static_cast<std::size_t>(header.address_count()) * sizeof(mapping_t);
+-			if (_mmap.open(mapname, byteSize)) {
+-				_id2offset = { static_cast<mapping_t*>(_mmap.data()), header.address_count() };
+-			} else if (_mmap.create(mapname, byteSize)) {
+-				_id2offset = { static_cast<mapping_t*>(_mmap.data()), header.address_count() };
+-				unpack_file(in, header, a_failOnError);
+-				std::sort(_id2offset.begin(), _id2offset.end(), [](auto&& a_lhs, auto&& a_rhs) {
+-					return a_lhs.id < a_rhs.id;
+-				});
+-			} else {
+-				return stl::report_and_error("failed to create shared mapping"sv, a_failOnError);
++			switch (format) {
++			case 1:
++			case 2:
++				{
++					header_t header;
++					header.read(in);
++					if (header.version() != a_version) {
++						return stl::report_and_error("version mismatch"sv, a_failOnError);
++					}
++
++					auto mapname = L"CommonLibSSEOffsets-v2-"s;
++					mapname += a_version.wstring();
++					const auto byteSize = static_cast<std::size_t>(header.address_count()) * sizeof(mapping_t);
++					if (_mmap.open(mapname, byteSize)) {
++						_id2offset = { static_cast<mapping_t*>(_mmap.data()), header.address_count() };
++					} else if (_mmap.create(mapname, byteSize)) {
++						_id2offset = { static_cast<mapping_t*>(_mmap.data()), header.address_count() };
++						unpack_file(in, header, a_failOnError);
++						std::sort(_id2offset.begin(), _id2offset.end(), [](auto&& a_lhs, auto&& a_rhs) {
++							return a_lhs.id < a_rhs.id;
++						});
++					} else {
++						return stl::report_and_error("failed to create shared mapping"sv, a_failOnError);
++					}
++
++					_loadedFormat = format == 1 ? Format::SSEv1 : Format::SSEv2;
++					return true;
++				}
++			case 5:
++				{
++					header_v5_t header;
++					header.read(in);
++					return load_v5(a_filename, header, a_version, a_failOnError);
++				}
++			default:
++				return stl::report_and_error(
++					std::format(
++						"Unsupported address library format: {}\n"
++						"This means this script extender plugin is incompatible with the address "
++						"library available for this version of the game, and thus does not "
++						"support it."sv,
++						format),
++					a_failOnError);
+ 			}
+ 		} catch (const std::system_error&) {
+ 			return stl::report_and_error(
+@@ -129,8 +168,35 @@ namespace REL
+ 				a_failOnError);
+ 			return false;
+ 		}
++	}
+ 
+-		return true;
++	bool IDDatabase::load_v5(stl::zwstring a_filename, header_v5_t a_header, Version a_version, bool a_failOnError)
++	{
++		if (a_header.version() != a_version) {
++			return stl::report_and_error("version mismatch"sv, a_failOnError);
++		}
++
++		try {
++			istream_t in(a_filename.data(), std::ios::in | std::ios::binary);
++			// Skip the v5 header (format + version[4] + name[64] + pointerSize
++			// + dataFormat + offsetCount).
++			in.ignore(static_cast<std::streamsize>(sizeof(std::int32_t) + sizeof(std::uint32_t) * 4 + 64 + sizeof(std::int32_t) * 3));
++
++			_denseData.resize(a_header.offset_count());
++			in.read(
++				reinterpret_cast<char*>(_denseData.data()),
++				static_cast<std::streamsize>(_denseData.size() * sizeof(std::uint32_t)));
++			_id2offsetDense = std::span<const std::uint32_t>{ _denseData };
++			_loadedFormat = Format::SSEv5;
++			return true;
++		} catch (const std::system_error&) {
++			return stl::report_and_error(
++				std::format(
++					"Failed to read the address library with the path: {}\n"
++					"This means the address library file is corrupt or incomplete."sv,
++					stl::utf16_to_utf8(a_filename).value_or("<unknown filename>"s)),
++				a_failOnError);
++		}
+ 	}
+ 
+ #ifdef ENABLE_SKYRIM_VR
+diff --git a/xmake.lua b/xmake.lua
+index 4b5a93886..575b1f706 100644
+--- a/xmake.lua
++++ b/xmake.lua
+@@ -92,6 +92,9 @@ target("commonlibsse-ng")
+     -- set target kind
+     set_kind("static")
+ 
++    -- Match the plugin and the Rust static library (dynamic MSVC runtime).
++    set_runtimes("MD")
++
+     -- set build by default
+     set_default(os.scriptdir() == os.projectdir())
+ 
