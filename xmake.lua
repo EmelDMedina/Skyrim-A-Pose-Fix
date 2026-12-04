@@ -61,9 +61,10 @@ target(name)
     add_includedirs("lib/serdehkx")
     add_linkdirs("lib/serdehkx")
     add_links("serde_hkx_ffi")
-    -- Rust std library dependencies. kernel32 provides WaitOnAddress,
-    -- WakeByAddressSingle and WakeByAddressAll, used by std::sync.
-    add_syslinks("kernel32", "ntdll", "ws2_32", "userenv", "bcrypt", "advapi32")
+    -- Rust std library dependencies. synchronization.lib provides
+    -- WaitOnAddress, WakeByAddressSingle and WakeByAddressAll, used by
+    -- std::sync; kernel32/ntdll cover the rest of the Win32 imports.
+    add_syslinks("synchronization", "kernel32", "ntdll", "ws2_32", "userenv", "bcrypt", "advapi32")
 
     -- add src files
     add_files("src/**.cpp")

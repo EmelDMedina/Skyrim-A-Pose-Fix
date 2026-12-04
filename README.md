@@ -278,7 +278,7 @@ Casos comunes:
 - **`Unsupported address library format: 5`:** el DLL usa una versión antigua de CommonLibSSE-NG que no sabe leer el formato 5 de 1.7.99+. Usa el DLL generado por el workflow de este repositorio.
 - **Aparece un cuadro de diálogo con archivos corruptos:** esos `.hkx` no pudieron convertirse. Repáralos manualmente con `hkxc` de serde-hkx o sustitúyelos por versiones compatibles con SE/AE.
 - **`La conversión falla siempre:** comprueba que `serde_hkx_ffi.lib` se compiló para Windows x64 y que se enlazó correctamente. Si el enlazador da errores de símbolos duplicados del CRT (`LNK2005`), la biblioteca Rust y el plugin están usando runtimes distintos: recompila Rust con `RUSTFLAGS=-C target-feature=-crt-static` (o cambia ambos a `MT`).
-- **`LNK2019: __imp_WaitOnAddress`, `__imp_WakeByAddressSingle` o `__imp_WakeByAddressAll`:** falta `kernel32.lib`. El `xmake.lua` de este repositorio ya lo añade; si compilas con otra configuración, añade `kernel32` a `add_syslinks`.
+- **`LNK2019: __imp_WaitOnAddress`, `__imp_WakeByAddressSingle` o `__imp_WakeByAddressAll`:** falta `Synchronization.lib`. El `xmake.lua` de este repositorio ya la añade; si compilas con otra configuración, añade `synchronization` a `add_syslinks` (no basta con `kernel32`).
 - **No se puede escribir el archivo:** verifica permisos y que el archivo no sea de solo lectura. Con MO2, asegúrate de que la escritura se realiza a través del VFS.
 - **El juego sigue en A-Pose:** revisa el log para ver si la ruta de la animación se resolvió correctamente y si el archivo existe.
 - **Cargado infinito:** el plugin redirige al comportamiento dummy cuando la conversión no es posible; si persiste, revisa el log para identificar el grafo afectado.
